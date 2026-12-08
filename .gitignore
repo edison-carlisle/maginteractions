@@ -5,7 +5,7 @@
 !.gitignore
 !*.py
 !*.ipynb
-!*.md
+!README.md
 !requirements.txt
 !MnTeData/
 !MnTeData/0.800_MnTe.mcif
