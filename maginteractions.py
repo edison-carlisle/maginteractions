@@ -520,27 +520,25 @@ class MagInteractions:
             j_hessian (array): 3x3 array representing the Hessian of J(q) at the
                 specified q-vector and mode.
         """
+        q_vec = np.asarray(q_vec, dtype=float)
+        if q_vec.shape != (3,) or not np.isfinite(q_vec).all():
+            raise ValueError('q_vec must be a finite Cartesian vector with shape (3,).')
+        if not np.isfinite(hstep) or hstep <= 0:
+            raise ValueError('hstep must be finite and positive.')
+
         j_hessian = np.zeros((3, 3))
+        steps = hstep * np.eye(3)
+        center = self.calc_j_q(q_vec)[mode, 0]
 
-        for i in range(3):
-            for j in range(3):
-                if i == j:
-                    h_vec = np.zeros(3)
-                    h_vec[i] = hstep
-                    j_hessian[i, i] = (self.calc_j_q(q_vec + h_vec)[mode]
-                                       - 2 * self.calc_j_q(q_vec)[mode]
-                                       + self.calc_j_q(q_vec - h_vec)[mode]) / hstep**2
-                else:
-                    hi = np.zeros(3)
-                    hj = np.zeros(3)
-
-                    hi[i] = hstep
-                    hj[j] = hstep
-
-                    j_hessian[i, j] = 0.25 / hstep**2 * (self.calc_j_q(q_vec + hi + hj)[mode]
-                                                         - self.calc_j_q(q_vec - hi + hj)[mode]
-                                                         - self.calc_j_q(q_vec + hi - hj)[mode]
-                                                         + self.calc_j_q(q_vec - hi - hj)[mode])
+        for i, hi in enumerate(steps):
+            plus, minus = self.calc_j_q([q_vec + hi, q_vec - hi])[mode]
+            j_hessian[i, i] = (plus - 2 * center + minus) / hstep**2
+            for j, hj in enumerate(steps[:i]):
+                pp, pm, mp, mm = self.calc_j_q([
+                    q_vec + hi + hj, q_vec + hi - hj,
+                    q_vec - hi + hj, q_vec - hi - hj,
+                ])[mode]
+                j_hessian[i, j] = j_hessian[j, i] = (pp - pm - mp + mm) / (4 * hstep**2)
 
         return j_hessian
 
@@ -650,7 +648,7 @@ class MagInteractions:
             if ord_vec is None:
                 raise ValueError(
                     'If j_0 is not provided, ord_vec must be provided to calculate j_0.')
-            j_0 = self.calc_j_q(ord_vec)[mode]
+            j_0 = self.calc_j_q(ord_vec)[mode, 0]
 
         if j_hessian is None:
             if ord_vec is None:
@@ -802,7 +800,7 @@ class MagInteractions:
                     if ord_vec is None:
                         raise ValueError(
                             'If j_0 is not provided, ord_vec must be provided to calculate j_0.')
-                    j_0 = self.calc_j_q(ord_vec)[mode]
+                    j_0 = self.calc_j_q(ord_vec)[mode, 0]
 
                 damping_matrices = self.calculate_damping_matrix(
                     j_0=j_0, j_hessian=j_hessian,
@@ -897,7 +895,7 @@ class MagInteractions:
             None: the calculated parameters are stored as attributes of the class (self.orfs,
                 self.lmops, and self.damping_matrices)."""
 
-        j_0 = self.calc_j_q(ord_vec)[mode]
+        j_0 = self.calc_j_q(ord_vec)[mode, 0]
 
         j_hessian = self.calculate_j_hessian(ord_vec, mode=mode, hstep=hstep)
 
