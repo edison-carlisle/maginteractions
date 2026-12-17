@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 """Class to find the magnetic interactions of a spin system from mPDF data."""
 
+from dataclasses import dataclass
+from typing import Optional
 from itertools import combinations_with_replacement
 
 import numpy as np
@@ -9,6 +11,33 @@ from scipy.spatial import Voronoi
 from scipy.special import kn
 
 from diffpy.mpdf.magutils import calculate_avg_spin_magnitude
+
+
+@dataclass
+class ExchangeSpectrum:
+    """Cartesian q (Å⁻¹), ascending energies (K), and optional complex mode columns."""
+    q_vecs: np.ndarray
+    eigenvalues: np.ndarray
+    eigenvectors: Optional[np.ndarray]
+
+
+@dataclass
+class CorrelationResult:
+    """Temperature (K), field (K), Cartesian damping (Å⁻²), and local moment."""
+    temperatures: np.ndarray
+    orfs: np.ndarray
+    damping_matrices: np.ndarray
+    lmops: np.ndarray
+    real_orf_residuals: Optional[np.ndarray] = None
+
+
+def _cartesian_q(q_vecs):
+    q = np.asarray(q_vecs)
+    if q.shape == (3,):
+        q = q[None, :]
+    if q.ndim != 2 or q.shape[1] != 3 or np.iscomplexobj(q) or not np.isfinite(q).all():
+        raise ValueError("Expected finite Cartesian q with shape (3,) or (n_q, 3).")
+    return np.asarray(q, dtype=float)
 
 
 class MagInteractions:
@@ -57,7 +86,7 @@ class MagInteractions:
         if magstruc is None:
             # "Manual" mode: no MagStructure object provided. Only the
             # reciprocal-lattice geometry and the k-space interaction
-            # matrix (make_interaction_matrix, calc_j_q) are usable in
+            # matrix (make_interaction_matrix, exchange_spectrum) are usable in
             # this mode. Methods that need real-space neighbor
             # information (r_nn, g_nn, calculate_orf_real_space,
             # calculate_lmop, etc.) require a magstruc object and will
@@ -209,49 +238,17 @@ class MagInteractions:
 
         return self.spin_squared / (self.spin_dim * temperatures)
 
-    def calc_j_q(self, q_vecs, diagonalize=True, store=False, return_eig_vecs=False):
-        """calculates the Fourier transform of the interaction matrix, J(q), for a list
-        of q-vectors. If diagonalize is True, also diagonalizes J(q) and returns the
-        eigenvalues and eigenvectors. If store is True, stores the calculated J(q) and
-        eigenvalues/eigenvectors as attributes of the class. If return_eig_vecs is True,
-        returns both the eigenvalues and eigenvectors; otherwise, returns only the
-        eigenvalues.
+    def exchange_matrix(self, q_vecs: np.ndarray) -> np.ndarray:
+        """Return complex128 J(q) in K, shaped (q, site-component, site-component).
 
-        Args:
-            q_vecs (list): list of q-vectors to calculate J(q) for.
-            diagonalize (bool): whether to diagonalize J(q) and return
-                eigenvalues/eigenvectors.
-            store (bool): whether to store the calculated J(q) and eigenvalues/
-                eigenvectors as attributes of the class.
-            return_eig_vecs (bool): whether to return both eigenvalues and eigenvectors
-                (if diagonalize is True) or just eigenvalues.
-
-        Returns:
-            j_q (array): if diagonalize is False, returns an array of shape (n_q, C, C, N, N)
-                containing the calculated J(q) tensors for each q-vector. If diagonalize
-                is True and return_eig_vecs is False, returns an array of shape (C*N, n_q)
-                containing the eigenvalues of J(q) for each q-vector. If diagonalize is
-                True and return_eig_vecs is True, returns a tuple of two arrays: the first
-                array has shape (C*N, n_q) and contains the eigenvalues of J(q) for each
-                q-vector, and the second array has shape (C*N, C*N, n_q) and contains the real parts of the
-                eigenvectors (mode, component, q). C is 1 for isotropic exchange and 3 otherwise.
+        Cartesian q in Å⁻¹ has shape (3,) or (n_q, 3). Convert reciprocal
+        lattice units with q_cartesian = hkl @ model.recip_lats.
         """
-        q_vecs = np.array(q_vecs).reshape((-1, 3))
-        n_q = len(q_vecs)
-
-        rx_max, ry_max, rz_max = self.j_mat.shape[-3:]
-        rx_max = int((rx_max + 1) / 2)
-        ry_max = int((ry_max + 1) / 2)
-        rz_max = int((rz_max + 1) / 2)
-
-        components = 1 if self.isotropic_exchange else 3
+        q_vecs = _cartesian_q(q_vecs)
+        rx_max, ry_max, rz_max = (np.array(self.j_mat.shape[-3:]) + 1) // 2
+        components = self.j_mat.shape[0]
         modes = components * self.N
-        j_q = np.zeros((n_q, components, components, self.N, self.N), dtype=np.complex128)
-        if diagonalize:
-            j_mu_q = np.empty((n_q, modes))
-            if store or return_eig_vecs:
-                u_q = np.empty((n_q, modes, modes))
-
+        j_q = np.zeros((len(q_vecs), components, components, self.N, self.N), dtype=complex)
         translations = []
         for rx in range(1 - rx_max, rx_max):
             for ry in range(1 - ry_max, ry_max):
@@ -264,34 +261,18 @@ class MagInteractions:
             for r_vec, block in translations:
                 j_q[k] += block * np.exp(-1j * np.dot(q_vec, r_vec))
 
-            if diagonalize:
-                if self.isotropic_exchange:
-                    jq_matrix = j_q[k].reshape((self.N, self.N)) 
-                else:
-                    jq_matrix = j_q[k].transpose(2, 0, 3, 1).reshape(3 * self.N, 3 * self.N)
-                eig_vals, eig_vecs = np.linalg.eigh(jq_matrix)
-                j_mu_q[k] = eig_vals.astype('float64')
-                if store or return_eig_vecs:
-                    u_q[k] = eig_vecs.real
+        return j_q.transpose(0, 3, 1, 4, 2).reshape(len(q_vecs), modes, modes)
 
-        if diagonalize:
-            if store:
-                self.q_vecs = q_vecs
-                self.j_q = j_mu_q
-                self.u_q = u_q
-
-            if return_eig_vecs:
-                return j_mu_q.T, u_q.T
-            else:
-                return j_mu_q.T
-
+    def exchange_spectrum(self, q_vecs: np.ndarray, *, eigenvectors: bool = False) -> ExchangeSpectrum:
+        """Evaluate Cartesian q (Å⁻¹). Values have axes (q, mode), vectors (q, component, mode)."""
+        q = _cartesian_q(q_vecs)
+        matrices = self.exchange_matrix(q)
+        if eigenvectors:
+            values, vectors = np.linalg.eigh(matrices)
         else:
-            j_q = j_q.astype('float64')
-
-            if store:
-                self.q_vecs = q_vecs
-                self.j_q = j_q
-            return j_q
+            values = np.linalg.eigvalsh(matrices)
+            vectors = None
+        return ExchangeSpectrum(q.copy(), values, vectors)
 
     def filter_spin_positions(self, r_max=None):
         """filters the spin positions in magstruc to only include those within r_max of the spins
@@ -368,81 +349,80 @@ class MagInteractions:
             orf (float): calculated value of the ORF for the system.
         """
 
-        original_damping = getattr(self.magstruc, 'dampingMat', None)
-        damping_mat_was_set = False
-
-        if correlation_method == 'full' and damping_matrix is not None:
+        missing = object()
+        original = getattr(self.magstruc, "dampingMat", missing)
+        override = correlation_method == "full" and damping_matrix is not None
+        if override:
             self.magstruc.dampingMat = damping_matrix
-            damping_mat_was_set = True
         elif corr_length != 0.0:
-            lmop *= np.exp(self.r_nn / 2.0 / corr_length)
+            lmop = lmop * np.exp(self.r_nn / 2.0 / corr_length)
 
-        xyz = self.magstruc.atoms
-        s_xyz = self.magstruc.spins
-        calc_idxs = self.magstruc.calcIdxs
+        try:
+            xyz = self.magstruc.atoms
+            s_xyz = self.magstruc.spins
+            calc_idxs = self.magstruc.calcIdxs
 
-        # set up real space grid
-        if r is None:
-            r = np.arange(r_min - extended_r_min, self.r_max + extended_r_max + r_step,
-                          r_step)
-            r = np.round(r, decimals=6)
+            # set up real space grid
+            if r is None:
+                r = np.arange(r_min - extended_r_min, self.r_max + extended_r_max + r_step,
+                              r_step)
+                r = np.round(r, decimals=6)
 
-            # don't calculate for negative r
-            if r[0] < 0:
-                start_idx = np.argmin(np.abs(r))
-                if r[start_idx] < 0:
-                    start_idx += 1
-                r = r[start_idx:]
+                # don't calculate for negative r
+                if r[0] < 0:
+                    start_idx = np.argmin(np.abs(r))
+                    if r[start_idx] < 0:
+                        start_idx += 1
+                    r = r[start_idx:]
 
-        if r_bin is None:
-            r_bin = np.concatenate([r - r_step / 2, [r[-1] + r_step / 2]])
+            if r_bin is None:
+                r_bin = np.concatenate([r - r_step / 2, [r[-1] + r_step / 2]])
 
-        s1 = np.zeros(len(r))
+            s1 = np.zeros(len(r))
 
-        if isinstance(calc_idxs, str) and calc_idxs == 'all':
-            calc_idxs = np.arange(len(xyz))
+            if isinstance(calc_idxs, str) and calc_idxs == 'all':
+                calc_idxs = np.arange(len(xyz))
 
-        for uu in calc_idxs:
-            ri = xyz[uu]
-            rj = xyz
-            si = s_xyz[uu]
-            if correlation_method == 'full':
-                sj = self.magstruc.generateScaledSpins(uu)
-                sj = np.where(np.isnan(sj), s_xyz, sj)
-            else:
-                sj = s_xyz
+            for uu in calc_idxs:
+                ri = xyz[uu]
+                rj = xyz
+                si = s_xyz[uu]
+                if correlation_method == 'full':
+                    sj = self.magstruc.generateScaledSpins(uu)
+                    sj = np.where(np.isnan(sj), s_xyz, sj)
+                else:
+                    sj = s_xyz
 
-            d_xyz = rj - ri
-            d1_xyz = np.sqrt(np.sum(d_xyz ** 2, axis=1))
+                d_xyz = rj - ri
+                d1_xyz = np.sqrt(np.sum(d_xyz ** 2, axis=1))
 
-            sisj = np.sum(si * sj, axis=1)
-            s1 += np.histogram(d1_xyz, bins=r_bin, weights=sisj)[0]
+                sisj = np.sum(si * sj, axis=1)
+                s1 += np.histogram(d1_xyz, bins=r_bin, weights=sisj)[0]
 
-        j_r = np.concatenate([[0.0], self.j_ij, np.zeros(len(self.neighbor_distances)
-                                                         - len(self.j_ij) - 1)])
+            j_r = np.concatenate([[0.0], self.j_ij, np.zeros(len(self.neighbor_distances)
+                                                             - len(self.j_ij) - 1)])
 
-        s2 = np.histogram(self.neighbor_distances, bins=r_bin, weights=j_r)[0]
+            s2 = np.histogram(self.neighbor_distances, bins=r_bin, weights=j_r)[0]
 
-        scale = (lmop / self.g / self.vector_mag) ** 2 / (self.spin_squared * len(calc_idxs))
+            scale = (lmop / self.g / self.vector_mag) ** 2 / (self.spin_squared * len(calc_idxs))
 
-        if correlation_method != 'full' and corr_length != 0.0:
-            scale = scale * np.exp(-r / corr_length)
+            if correlation_method != 'full' and corr_length != 0.0:
+                scale = scale * np.exp(-r / corr_length)
 
-        orf_r = s1 * s2 * scale
+            orf_r = s1 * s2 * scale
 
-        orf = np.sum(orf_r)
-
-        # Restore the original state before returning
-        if damping_mat_was_set:
-            if original_damping is not None:
-                self.magstruc.dampingMat = original_damping
-            else:
-                del self.magstruc.dampingMat
+            orf = np.sum(orf_r)
+        finally:
+            if override:
+                if original is missing:
+                    del self.magstruc.dampingMat
+                else:
+                    self.magstruc.dampingMat = original
 
         return orf
 
     def calculate_orf_reciprocal_space(self, n_bz_vecs=2, n_recip_lats=2,
-                                       store=True):
+                                       store=True, *, spectrum: Optional[ExchangeSpectrum] = None):
         """calculates the Onsager reaction field (ORF) for the system at each
         temperature from the Fourier transform of the interaction matrix, J(q),
         based on the input parameters.
@@ -452,19 +432,24 @@ class MagInteractions:
                 allowing repetition. Each distinct average has equal weight.
             n_recip_lats (int): largest absolute reciprocal lattice index
                 along each primitive axis when constructing the Voronoi cell.
+            spectrum: optional equally weighted first-zone spectrum for this model.
             store (bool): whether to store the calculated ORF values as an
                 attribute of the class. Default is True.
         """
 
-        bz_pts = self._brillouin_zone_points(n_bz_vecs, n_recip_lats)
-        self.calc_j_q(bz_pts, diagonalize=True, store=True)
-        max_orf = np.max(self.j_q)
+        if spectrum is None:
+            spectrum = self.brillouin_zone_spectrum(n_bz_vecs, n_recip_lats)
+        energies = spectrum.eigenvalues
+        if (energies.shape != (len(spectrum.q_vecs), self.N * self.j_mat.shape[0])
+                or not energies.size or not np.isfinite(energies).all()):
+            raise ValueError("Expected a finite first-zone spectrum with one row per q.")
+        max_orf = energies.max()
         orfs = np.empty(self.n_temps)
         for i, chi_0 in enumerate(self.calc_chi_0()):
             min_orf = max_orf - 1 / chi_0
 
             def orf_constraint(orf):
-                return np.sum((1 - chi_0 * (self.j_q - orf[0]))**(-1)) - self.j_q.size
+                return np.sum((1 - chi_0 * (energies - orf[0]))**(-1)) - energies.size
 
             bounds = (min_orf, max_orf)
             result = least_squares(orf_constraint, np.mean(bounds), bounds=bounds)
@@ -476,6 +461,10 @@ class MagInteractions:
             self.orfs = orfs
 
         return orfs
+
+    def brillouin_zone_spectrum(self, n_bz_vecs: int = 2, n_recip_lats: int = 2) -> ExchangeSpectrum:
+        """Evaluate exchange at equally weighted first-zone vertex averages."""
+        return self.exchange_spectrum(self._brillouin_zone_points(n_bz_vecs, n_recip_lats))
 
     def _brillouin_zone_points(self, n_bz_vecs, n_recip_lats):
         """Sample the origin Voronoi cell using distinct vertex averages."""
@@ -522,16 +511,16 @@ class MagInteractions:
 
         j_hessian = np.zeros((3, 3))
         steps = hstep * np.eye(3)
-        center = self.calc_j_q(q_vec)[mode, 0]
+        center = self.exchange_spectrum(q_vec).eigenvalues[0, mode]
 
         for i, hi in enumerate(steps):
-            plus, minus = self.calc_j_q([q_vec + hi, q_vec - hi])[mode]
+            plus, minus = self.exchange_spectrum([q_vec + hi, q_vec - hi]).eigenvalues[:, mode]
             j_hessian[i, i] = (plus - 2 * center + minus) / hstep**2
             for j, hj in enumerate(steps[:i]):
-                pp, pm, mp, mm = self.calc_j_q([
+                pp, pm, mp, mm = self.exchange_spectrum([
                     q_vec + hi + hj, q_vec + hi - hj,
                     q_vec - hi + hj, q_vec - hi - hj,
-                ])[mode]
+                ]).eigenvalues[:, mode]
                 j_hessian[i, j] = j_hessian[j, i] = (pp - pm - mp + mm) / (4 * hstep**2)
 
         return j_hessian
@@ -642,7 +631,7 @@ class MagInteractions:
             if ord_vec is None:
                 raise ValueError(
                     'If j_0 is not provided, ord_vec must be provided to calculate j_0.')
-            j_0 = self.calc_j_q(ord_vec)[mode, 0]
+            j_0 = self.exchange_spectrum(ord_vec).eigenvalues[0, mode]
 
         if j_hessian is None:
             if ord_vec is None:
@@ -794,7 +783,7 @@ class MagInteractions:
                     if ord_vec is None:
                         raise ValueError(
                             'If j_0 is not provided, ord_vec must be provided to calculate j_0.')
-                    j_0 = self.calc_j_q(ord_vec)[mode, 0]
+                    j_0 = self.exchange_spectrum(ord_vec).eigenvalues[0, mode]
 
                 damping_matrices = self.calculate_damping_matrix(
                     j_0=j_0, j_hessian=j_hessian,
@@ -851,41 +840,23 @@ class MagInteractions:
 
         return lmops
 
-    def calculate_correlation_parameters(self, ord_vec, n_ord_vec=1, mode=-1, hstep=1e-4,
-                                         dim=3, calc_orf=True, sum_rule_orf=False,
-                                         isotropic=False, n_bz_vecs=2, n_recip_lats=2):
-        """calculates the parameters related to the magnetic correlations in the system,
-        including the subspace of the correlation function corresponding to the specified
-        dimensionality of correlations, the damping matrix, and the local magnetic order
-        parameter (LMOP) at each temperature. The ORF can also be calculated as part of
-        this function, either using the sum rule or by directly calculating the ORF from
-        the real space correlations.
+    def calculate_correlations(self, ord_vec: np.ndarray, *, n_ord_vec: int = 1,
+                               mode: int = -1, hstep: float = 1e-4, dim: int = 3,
+                               orf_method: Optional[str] = None, orfs: Optional[np.ndarray] = None,
+                               isotropic: bool = False, n_bz_vecs: int = 2,
+                               n_recip_lats: int = 2, real_orf_atol: Optional[float] = None
+                               ) -> CorrelationResult:
+        """Compute independent temperature-resolved arrays at Cartesian ord_vec (Å⁻¹).
 
-        Args:
-            ord_vec (array): 3D array representing the magnetic ordering vector.
-            n_ord_vec (int): number of ordering vectors equivalent to the given ordering
-                vector.
-            mode (int): index of the mode for which to calculate the Hessian of J(q)
-                at the ordering vector. Default is -1, which corresponds to the mode with
-                the largest eigenvalue.
-            hstep (float): step size for finite difference calculation of the Hessian of J(q).
-            dim (int): dimensionality of the magnetic correlations to consider. Must be 1, 2,
-                or 3. Default is 3.
-            calc_orf (bool): whether to calculate the Onsager reaction field (ORF) for the
-                system as part of this function. Default is True.
-            sum_rule_orf (bool): whether to calculate the ORF using the sum rule (True) or by
-                directly calculating the ORF from the real space correlations (False). Default
-                is False. Only used if calc_orf is True.
-            isotropic (bool): whether to calculate an isotropic damping matrix. If True,
-                the calculated damping matrix will be isotropic. Default is False.
-            n_bz_vecs (int): number of vertices per average in reciprocal ORF sampling.
-            n_recip_lats (int): reciprocal lattice index cutoff for constructing the BZ.
-
-        Returns:
-            None: the calculated parameters are stored as attributes of the class (self.orfs,
-                self.lmops, and self.damping_matrices)."""
-
-        j_0 = self.calc_j_q(ord_vec)[mode, 0]
+        Choose 'real' (default), 'reciprocal', or supply one field in K per
+        temperature. For a real-space solve, real_orf_residuals gives field minus the
+        pair-derived field (K) per temperature, including bound-limited fits.
+        Set real_orf_atol (K) to reject real-space residuals above a chosen tolerance.
+        Damping has shape (temperature, 3, 3), in Cartesian Å⁻².
+        """
+        if orf_method not in (None, "real", "reciprocal") or (orfs is not None and orf_method):
+            raise ValueError("Select a real or reciprocal ORF method, or supply orfs alone.")
+        j_0 = self.exchange_spectrum(ord_vec).eigenvalues[0, mode]
 
         j_hessian = self.calculate_j_hessian(ord_vec, mode=mode, hstep=hstep)
 
@@ -896,68 +867,81 @@ class MagInteractions:
         else:
             subspace_vecs = None
 
-        if calc_orf:
-            if sum_rule_orf:
-                self.calculate_orf_reciprocal_space(n_bz_vecs=n_bz_vecs,
-                                                    n_recip_lats=n_recip_lats,
-                                                    store=True)
-            else:
-                for i in range(self.n_temps):
+        if real_orf_atol is not None and (not np.isfinite(real_orf_atol) or real_orf_atol < 0
+                                          or orfs is not None or orf_method == "reciprocal"):
+            raise ValueError("real_orf_atol requires a real-space solve and a finite nonnegative tolerance.")
+        residuals = None
+        if orfs is not None:
+            fields = np.array(orfs, dtype=float, copy=True)
+            if fields.shape != self.temperatures.shape or not np.isfinite(fields).all():
+                raise ValueError("Expected one finite ORF per temperature.")
+        elif orf_method == "reciprocal":
+            fields = self.calculate_orf_reciprocal_space(n_bz_vecs, n_recip_lats, store=False)
+        else:
+            solutions = [
+                self._solve_real_space_orf(t, j_0, j_hessian, subspace_vecs, n_ord_vec, dim, isotropic)
+                for t in self.temperatures
+            ]
+            fields, residuals = np.asarray(solutions).T
+            if real_orf_atol is not None and np.any(np.abs(residuals) > real_orf_atol):
+                i = np.argmax(np.abs(residuals))
+                raise RuntimeError(f"ORF residual {residuals[i]:g} K at {self.temperatures[i]:g} K "
+                                   f"exceeds the tolerance of {real_orf_atol:g} K.")
 
-                    def orf_residual(orf):
-                        temperature = self.temperatures[i]
-                        temperature = np.array([temperature])
-
-                        damping_matrix = self.calculate_damping_matrix(j_0=j_0,
-                                                                       isotropic=isotropic,
-                                                                       orfs=orf,
-                                                                       temperatures=temperature,
-                                                                       j_hessian=j_hessian,
-                                                                       store=False)
-
-                        lmop = self.calculate_lmop(j_0=j_0, n_ord_vec=n_ord_vec, dim=dim,
-                                                   orfs=orf, temperatures=temperature,
-                                                   damping_matrices=damping_matrix,
-                                                   use_stored_damping_matrices=False,
-                                                   j_hessian=j_hessian,
-                                                   subspace_vecs=subspace_vecs, store=False)
-
-                        if dim != 3 and not isotropic:
-                            damping_matrix = self.calc_3d_damping_matrix(
-                                damping_matrix=damping_matrix, subspace_vecs=subspace_vecs)
-
-                        damping_matrix = damping_matrix[0]  # make it 2D instead of 3D since we're
-                        # only calculating for one temperature at a time
-
-                        if isotropic:
-                            corr_length = (self.r_nn /
-                                           np.sqrt(self.r_nn_vec @ damping_matrix @ self.r_nn_vec))
-                            orf_calc = self.calculate_orf_real_space(lmop=lmop,
-                                                                     corr_length=corr_length)
-                        else:
-                            orf_calc = self.calculate_orf_real_space(lmop=lmop,
-                                                                     damping_matrix=damping_matrix,
-                                                                     correlation_method='full')
-
-                        return orf - orf_calc
-
-                    chi_0 = self.calc_chi_0(temperatures=self.temperatures[i])
-                    max_orf = j_0
-                    min_orf = max_orf - 1 / chi_0
-                    orf_guess = np.mean([min_orf, max_orf])
-                    bounds = (min_orf, max_orf)
-
-                    orf_result = least_squares(orf_residual, orf_guess, bounds=bounds,
-                                               method='trf')
-                    self.orfs[i] = orf_result.x[0]
-
-        self.calculate_damping_matrix(j_0=j_0, isotropic=isotropic, j_hessian=j_hessian,
-                                      store=True)
-
-        self.calculate_lmop(n_ord_vec=n_ord_vec, dim=dim, use_stored_damping_matrices=True,
-                            j_0=j_0, j_hessian=j_hessian, subspace_vecs=subspace_vecs,
-                            store=True)
-
+        damping = self.calculate_damping_matrix(j_0=j_0, isotropic=isotropic,
+                                                j_hessian=j_hessian, orfs=fields)
+        lmops = self.calculate_lmop(n_ord_vec=n_ord_vec, dim=dim, damping_matrices=damping,
+                                    j_0=j_0, j_hessian=j_hessian, subspace_vecs=subspace_vecs,
+                                    orfs=fields)
         if dim != 3 and not isotropic:
-            self.damping_matrices = self.calc_3d_damping_matrix(
-                damping_matrix=self.damping_matrices, subspace_vecs=subspace_vecs)
+            damping = self.calc_3d_damping_matrix(damping, subspace_vecs)
+        return CorrelationResult(self.temperatures.copy(), fields, damping, lmops, residuals)
+
+    def _solve_real_space_orf(self, temperature, j_0, j_hessian, subspace_vecs,
+                              n_ord_vec, dim, isotropic):
+        temperatures = np.array([temperature])
+
+        def orf_residual(orf):
+            damping_matrix = self.calculate_damping_matrix(j_0=j_0,
+                                                           isotropic=isotropic,
+                                                           orfs=orf,
+                                                           temperatures=temperatures,
+                                                           j_hessian=j_hessian,
+                                                           store=False)
+
+            lmop = self.calculate_lmop(j_0=j_0, n_ord_vec=n_ord_vec, dim=dim,
+                                       orfs=orf, temperatures=temperatures,
+                                       damping_matrices=damping_matrix,
+                                       use_stored_damping_matrices=False,
+                                       j_hessian=j_hessian,
+                                       subspace_vecs=subspace_vecs, store=False)
+
+            if dim != 3 and not isotropic:
+                damping_matrix = self.calc_3d_damping_matrix(
+                    damping_matrix=damping_matrix, subspace_vecs=subspace_vecs)
+
+            damping_matrix = damping_matrix[0]
+
+            if isotropic:
+                corr_length = (self.r_nn /
+                               np.sqrt(self.r_nn_vec @ damping_matrix @ self.r_nn_vec))
+                orf_calc = self.calculate_orf_real_space(lmop=lmop,
+                                                         corr_length=corr_length)
+            else:
+                orf_calc = self.calculate_orf_real_space(lmop=lmop,
+                                                         damping_matrix=damping_matrix,
+                                                         correlation_method='full')
+
+            return orf - orf_calc
+
+        chi_0 = self.calc_chi_0(temperatures=temperature)
+        max_orf = j_0
+        min_orf = max_orf - 1 / chi_0
+        orf_guess = np.mean([min_orf, max_orf])
+        bounds = (min_orf, max_orf)
+
+        orf_result = least_squares(orf_residual, orf_guess, bounds=bounds,
+                                   method='trf')
+        if not orf_result.success or not np.isfinite(orf_result.fun).all():
+            raise RuntimeError(f"Real-space ORF failed at {temperature} K: {orf_result.message}")
+        return orf_result.x[0], orf_result.fun.item()
