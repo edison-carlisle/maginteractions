@@ -227,14 +227,14 @@ class MagInteractions:
                 (if diagonalize is True) or just eigenvalues.
 
         Returns:
-            j_q (array): if diagonalize is False, returns an array of shape (n_q, N, N)
-                containing the calculated J(q) matrices for each q-vector. If diagonalize
-                is True and return_eig_vecs is False, returns an array of shape (n_q, N)
+            j_q (array): if diagonalize is False, returns an array of shape (n_q, C, C, N, N)
+                containing the calculated J(q) tensors for each q-vector. If diagonalize
+                is True and return_eig_vecs is False, returns an array of shape (C*N, n_q)
                 containing the eigenvalues of J(q) for each q-vector. If diagonalize is
                 True and return_eig_vecs is True, returns a tuple of two arrays: the first
-                array has shape (n_q, N) and contains the eigenvalues of J(q) for each
-                q-vector, and the second array has shape (n_q, N, N) and contains the
-                corresponding eigenvectors.
+                array has shape (C*N, n_q) and contains the eigenvalues of J(q) for each
+                q-vector, and the second array has shape (C*N, C*N, n_q) and contains the real parts of the
+                eigenvectors (mode, component, q). C is 1 for isotropic exchange and 3 otherwise.
         """
         q_vecs = np.array(q_vecs).reshape((-1, 3))
         n_q = len(q_vecs)
@@ -244,34 +244,35 @@ class MagInteractions:
         ry_max = int((ry_max + 1) / 2)
         rz_max = int((rz_max + 1) / 2)
 
-        if self.isotropic_exchange:
-            j_q = np.zeros((n_q, 1, 1, self.N, self.N), dtype='complex128')
-            j_mu_q = np.zeros((n_q, self.N))  # eigenvectors of j_q
-            u_q = np.zeros((n_q, self.N, self.N))  # eigenvalues of j_q
-        else:
-            j_q = np.zeros((n_q, 3, 3, self.N, self.N), dtype='complex128')
-            j_mu_q = np.zeros((n_q, 3 * self.N))  # eigenvectors of j_q
-            u_q = np.zeros((n_q, 3 * self.N, 3 * self.N))  # eigenvalues of j_q
+        components = 1 if self.isotropic_exchange else 3
+        modes = components * self.N
+        j_q = np.zeros((n_q, components, components, self.N, self.N), dtype=np.complex128)
+        if diagonalize:
+            j_mu_q = np.empty((n_q, modes))
+            if store or return_eig_vecs:
+                u_q = np.empty((n_q, modes, modes))
+
+        translations = []
+        for rx in range(1 - rx_max, rx_max):
+            for ry in range(1 - ry_max, ry_max):
+                for rz in range(1 - rz_max, rz_max):
+                    block = self.j_mat[..., rx, ry, rz]
+                    if np.any(block):
+                        translations.append((np.array([rx, ry, rz]) @ self.lat_vecs, block))
 
         for k, q_vec in enumerate(q_vecs):
-            for rx in range(1 - rx_max, rx_max):
-                for ry in range(1 - ry_max, ry_max):
-                    for rz in range(1 - rz_max, rz_max):
-                        r_vec = np.array([rx, ry, rz]) @ self.lat_vecs
-                        phase = np.exp(-1j * np.dot(q_vec, r_vec))
-                        j_q[k] += self.j_mat[..., rx, ry, rz] * phase
+            for r_vec, block in translations:
+                j_q[k] += block * np.exp(-1j * np.dot(q_vec, r_vec))
 
             if diagonalize:
                 if self.isotropic_exchange:
                     jq_matrix = j_q[k].reshape((self.N, self.N)) 
                 else:
-                    jq_matrix = np.zeros((3 * self.N, 3 * self.N), dtype = 'complex128')
-                    for i in range(self.N):
-                        for j in range(self.N):
-                            jq_matrix[3 * i:3 * (i + 1), 3 * j:3 * (j + 1)] = j_q[k, :, :, i, j]
+                    jq_matrix = j_q[k].transpose(2, 0, 3, 1).reshape(3 * self.N, 3 * self.N)
                 eig_vals, eig_vecs = np.linalg.eigh(jq_matrix)
                 j_mu_q[k] = eig_vals.astype('float64')
-                u_q[k] = eig_vecs.astype('float64')
+                if store or return_eig_vecs:
+                    u_q[k] = eig_vecs.real
 
         if diagonalize:
             if store:
@@ -447,29 +448,47 @@ class MagInteractions:
         based on the input parameters.
 
         Args:
-            n_bz_vecs (int): used for sampling vectors from the first
-                Brillouin zone (BZ) to calculate J(q). n_bz_vecs corresponds
-                to the number of points sampled in between two BZ vertices
-                (including the vertices themselves).
-            n_recip_lats (int): number of reciprocal lattice points to generate
-                in each direction for constructing the BZ.
+            n_bz_vecs (int): number of first-zone vertices in each average,
+                allowing repetition. Each distinct average has equal weight.
+            n_recip_lats (int): largest absolute reciprocal lattice index
+                along each primitive axis when constructing the Voronoi cell.
             store (bool): whether to store the calculated ORF values as an
                 attribute of the class. Default is True.
         """
 
-        # vectors inside 1BZ
-        # reciprocal lattice
-        recip_lat_pts = []
-        for h in range(-n_recip_lats, n_recip_lats + 1):
-            for k in range(-n_recip_lats, n_recip_lats + 1):
-                for ll in range(-n_recip_lats, n_recip_lats + 1):
-                    pt = np.array([h, k, ll]) @ self.recip_lats
-                    recip_lat_pts.append(pt)
-        recip_lat_pts = np.array(recip_lat_pts)
+        bz_pts = self._brillouin_zone_points(n_bz_vecs, n_recip_lats)
+        self.calc_j_q(bz_pts, diagonalize=True, store=True)
+        max_orf = np.max(self.j_q)
+        orfs = np.empty(self.n_temps)
+        for i, chi_0 in enumerate(self.calc_chi_0()):
+            min_orf = max_orf - 1 / chi_0
+
+            def orf_constraint(orf):
+                return np.sum((1 - chi_0 * (self.j_q - orf[0]))**(-1)) - self.j_q.size
+
+            bounds = (min_orf, max_orf)
+            result = least_squares(orf_constraint, np.mean(bounds), bounds=bounds)
+            if not result.success:
+                raise RuntimeError(f"ORF solve failed at T={self.temperatures[i]}: {result.message}")
+            orfs[i] = result.x[0]
+
+        if store:
+            self.orfs = orfs
+
+        return orfs
+
+    def _brillouin_zone_points(self, n_bz_vecs, n_recip_lats):
+        """Sample the origin Voronoi cell using distinct vertex averages."""
+        for count in (n_bz_vecs, n_recip_lats):
+            if not isinstance(count, (int, np.integer)) or count < 1:
+                raise ValueError("BZ sampling counts must be positive integers")
+        axis = np.arange(-n_recip_lats, n_recip_lats + 1)
+        indices = np.stack(np.meshgrid(axis, axis, axis, indexing="ij"), axis=-1)
+        recip_lat_pts = indices.reshape(-1, 3) @ self.recip_lats
 
         # build 1BZ
         vor = Voronoi(recip_lat_pts)
-        origin_index = np.where(np.all(recip_lat_pts == [0, 0, 0], axis=1))[0][0]
+        origin_index = len(recip_lat_pts) // 2
         bz_region = vor.regions[vor.point_region[origin_index]]
         bz_vertices = vor.vertices[bz_region]
 
@@ -477,32 +496,7 @@ class MagInteractions:
                            for combo in combinations_with_replacement(bz_vertices, n_bz_vecs)])
 
         bz_pts = np.round(bz_pts, 14)
-        bz_pts = np.unique(bz_pts, axis=0)
-
-        # Sample J(q) from BZ
-        self.calc_j_q(bz_pts, diagonalize=True, store=True)
-
-        orfs = np.zeros(self.n_temps)
-
-        for i in range(self.n_temps):
-            chi_0 = self.calc_chi_0(temperatures=self.temperatures[i])
-
-            max_orf = np.max(self.j_q)
-            min_orf = max_orf - 1 / chi_0
-            orf_guess = np.mean([min_orf, max_orf])
-
-            def orf_constraint(orf):
-                orf_sum = np.sum((1 - chi_0 * (self.j_q - orf[0]))**(-1))
-                return orf_sum - self.j_mat.shape[0] * self.N * len(bz_pts)
-
-            bounds = (min_orf, max_orf)
-            orfs[i] = least_squares(orf_constraint, orf_guess,
-                                    bounds=bounds).x[0]
-
-        if store:
-            self.orfs = orfs
-
-        return orfs
+        return np.unique(bz_pts, axis=0)
 
     def calculate_j_hessian(self, q_vec, mode=-1, hstep=1e-4):
         """calculates the Hessian of J(q) at a given q-vector for a specified mode
@@ -884,12 +878,8 @@ class MagInteractions:
                 is False. Only used if calc_orf is True.
             isotropic (bool): whether to calculate an isotropic damping matrix. If True,
                 the calculated damping matrix will be isotropic. Default is False.
-            n_bz_vecs (int): used for sampling vectors from the first Brillouin zone (BZ) to
-                calculate J(q) if sum_rule_orf is True. n_bz_vecs corresponds to the number
-                of points sampled in two BZ vertices (including the vertices themselves). Only
-                used if sum_rule_orf is True.
-            n_recip_lats (int): number of reciprocal lattice points to generate in each
-                direction for constructing the BZ. Only used if sum_rule_orf is True.
+            n_bz_vecs (int): number of vertices per average in reciprocal ORF sampling.
+            n_recip_lats (int): reciprocal lattice index cutoff for constructing the BZ.
 
         Returns:
             None: the calculated parameters are stored as attributes of the class (self.orfs,
